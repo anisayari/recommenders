@@ -14,7 +14,9 @@
 
 # Lint-as: python3
 """Tests for factorized top K layers."""
+from concurrent import futures
 import itertools
+import threading
 
 from absl.testing import parameterized
 
@@ -65,6 +67,79 @@ class FactorizedTopKTestBase(tf.test.TestCase, parameterized.TestCase):
 
     self.assertAllEqual(top_indices.numpy().astype(indices_dtype),
                         expected_top_indices)
+
+  def test_requires_index_before_query(self):
+    for layer in (factorized_top_k.Streaming(), factorized_top_k.BruteForce()):
+      with self.assertRaisesRegex(ValueError, "index"):
+        layer(tf.constant([[1.]]))
+
+  def test_invalid_reindex_preserves_previous_results(self):
+    candidates = tf.constant([[1.], [2.]])
+    layer = factorized_top_k.BruteForce(k=1)
+    layer.index(candidates, tf.constant(["first", "second"]))
+    for labels in (["one"], ["a", "b", "c"], "scalar"):
+      with self.assertRaisesRegex(ValueError, "identifier per candidate"):
+        layer.index(candidates, tf.constant(labels))
+    scores, ids = layer(tf.constant([[1.]]))
+    self.assertAllEqual(scores, [[2.]])
+    self.assertAllEqual(ids, [[b"second"]])
+
+  def test_rejects_misaligned_batches_with_unknown_cardinality(self):
+    # The cardinality after filtering is not known at index construction.
+    def dataset(rows, batch_size):
+      return (tf.data.Dataset.from_tensor_slices(rows)
+              .filter(lambda x: tf.constant(True))
+              .batch(batch_size))
+
+    candidates = dataset([[1.], [2.], [3.], [4.]], 2)
+    for count, size in [(2, 2), (6, 2), (4, 3), (3, 2)]:
+      layer = factorized_top_k.Streaming(k=1)
+      layer.index(candidates, dataset(tf.range(count), size))
+      with self.assertRaisesRegex(tf.errors.InvalidArgumentError,
+                                  "matching batch sizes"):
+        layer(tf.constant([[1.]]))
+
+  def test_matching_empty_batches_are_not_end_markers(self):
+    rows = tf.constant([[1.], [2.]])
+    labels = tf.constant(["a", "b"])
+
+    def with_empty_batch(x):
+      return tf.data.Dataset.from_tensors(x[:0]).concatenate(
+          tf.data.Dataset.from_tensors(x))
+
+    layer = factorized_top_k.Streaming(k=2)
+    layer.index(with_empty_batch(rows), with_empty_batch(labels))
+    scores, ids = layer(tf.constant([[1.]]))
+    self.assertAllEqual(scores, [[2., 1.]])
+    self.assertAllEqual(ids, [[b"b", b"a"]])
+
+  def test_concurrent_graph_queries_keep_each_iterators_row_numbers(self):
+    candidates = tf.reshape(tf.range(130, dtype=tf.float32), (-1, 1))
+    dataset = tf.data.Dataset.from_tensor_slices(candidates).batch(3)
+    layer = factorized_top_k.Streaming(k=2).index(dataset)
+    query = tf.constant([[1.]])
+    rank = tf.function(layer).get_concrete_function(query)
+    start = threading.Barrier(2)
+
+    def retrieve(_):
+      start.wait(timeout=30)
+      return rank(query)
+
+    with futures.ThreadPoolExecutor(2) as pool:
+      for scores, ids in pool.map(retrieve, range(2)):
+        self.assertAllEqual(scores, [[129., 128.]])
+        self.assertAllEqual(ids, [[129, 128]])
+
+  def test_candidate_errors_are_not_replaced_by_an_unbound_result(self):
+    def invalid(rows):
+      check = tf.debugging.assert_positive(-rows, message="bad features")
+      with tf.control_dependencies([check]):
+        return tf.identity(rows)
+
+    dataset = tf.data.Dataset.from_tensors([[1.], [2.]]).map(invalid)
+    layer = factorized_top_k.Streaming(k=1).index(dataset)
+    with self.assertRaisesRegex(tf.errors.InvalidArgumentError, "bad features"):
+      layer(tf.constant([[1.]]))
 
   @parameterized.parameters(
       itertools.product(

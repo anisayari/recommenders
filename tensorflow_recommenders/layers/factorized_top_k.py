@@ -40,6 +40,30 @@ def _wrap_batch_too_small_error(k: int):
                        "drop_remainder argument to True when batching your "
                        "candidates, or set the handle_incomplete_batches "
                        "argument to True in the constructor. ".format(k=k))
+    raise
+
+
+def _paired_batches(identifiers: tf.data.Dataset,
+                    candidates: tf.data.Dataset) -> tf.data.Dataset:
+  """Pair complete batches without silently truncating the longer dataset."""
+
+  def with_end(dataset, shape):
+    # zip ends at the shorter input, even if its cardinality is unknown.
+    # A size of -1 distinguishes the end marker from a real empty batch.
+    batches = dataset.map(lambda x: (x, tf.shape(x)[0]))
+    end = tf.zeros(shape, dataset.element_spec.dtype)
+    return batches.concatenate(tf.data.Dataset.from_tensors((end, -1)))
+
+  def check_sizes(ids, embeddings):
+    check = tf.debugging.assert_equal(
+        ids[1], embeddings[1],
+        message="Identifiers and candidates must have matching batch sizes.")
+    with tf.control_dependencies([check]):
+      return tf.not_equal(ids[1], -1)
+
+  pairs = tf.data.Dataset.zip((with_end(identifiers, [0]),
+                               with_end(candidates, [0, 0])))
+  return pairs.filter(check_sizes).map(lambda ids, rows: (ids[0], rows[0]))
 
 
 class TopK(abc.ABC):
@@ -131,19 +155,17 @@ class Streaming(tf.keras.layers.Layer, TopK):
     self._num_parallel_calls = num_parallel_calls
     self._sorted = sorted_order
 
-    self._counter = self.add_weight("counter", dtype=tf.int32)
-
   def index(self,
             candidates: tf.data.Dataset,
             identifiers: Optional[tf.data.Dataset] = None) -> "Streaming":
     """Sets the dataset of candidates over which to compute streaming top K.
 
     Args:
-      candidates: Matrix (or dataset) of candidate embeddings.
-      identifiers: Optional tensor (or dataset) of candidate identifiers. If
-        given these will be return to identify top candidates when performing
-        searches. If not given, indices into the candidates datset will be given
-        instead.
+      candidates: Dataset of batches of candidate embeddings.
+      identifiers: Optional dataset of candidate identifiers, with one
+        identifier per embedding and the same batch boundaries as candidates.
+        Mismatched batches raise InvalidArgumentError during retrieval. If
+        omitted, each query uses zero-based row indices into candidates.
 
     Returns:
       Self for chaining.
@@ -172,8 +194,9 @@ class Streaming(tf.keras.layers.Layer, TopK):
 
     k = k if k is not None else self._k
 
-    # Reset the element counter.
-    self._counter.assign(0)
+    if self._candidates is None:
+      raise ValueError("The `index` method must be called first to "
+                       "create the retrieval index.")
 
     def top_scores(candidate_index: tf.Tensor,
                    candidate_batch: tf.Tensor) -> Tuple[tf.Tensor, tf.Tensor]:
@@ -234,18 +257,19 @@ class Streaming(tf.keras.layers.Layer, TopK):
                  dtype=index_dtype)
     )
 
-    def enumerate_rows(batch: tf.Tensor) -> Tuple[tf.Tensor, tf.Tensor]:
-      """Enumerates rows in each batch using a total element counter."""
-
-      starting_counter = self._counter.read_value()
-      end_counter = self._counter.assign_add(tf.shape(batch)[0])
-
-      return tf.range(starting_counter, end_counter), batch
+    def enumerate_rows(start, batch):
+      # A scan keeps its offset local to this iterator. Concurrent calls may
+      # share a layer, and batches need not have the same number of rows.
+      end = start + tf.shape(batch)[0]
+      return end, (tf.range(start, end), batch)
 
     if self._identifiers is not None:
-      dataset = tf.data.Dataset.zip((self._identifiers, self._candidates))
-    else:
-      dataset = self._candidates.map(enumerate_rows)
+      dataset = _paired_batches(self._identifiers, self._candidates)
+    elif hasattr(self._candidates, "scan"):
+      dataset = self._candidates.scan(tf.constant(0), enumerate_rows)
+    else:  # Older TensorFlow releases only expose the experimental variant.
+      dataset = self._candidates.apply(
+          tf.data.experimental.scan(tf.constant(0), enumerate_rows))
 
     with _wrap_batch_too_small_error(k):
       results = (
@@ -284,6 +308,7 @@ class BruteForce(tf.keras.Model, TopK):
 
     self.query_model = query_model
     self._k = k
+    self._candidates = None
 
   def index(
       self,
@@ -304,10 +329,18 @@ class BruteForce(tf.keras.Model, TopK):
 
     Returns:
       Self.
+
+    Raises:
+      ValueError if candidates is not a matrix or the identifier count does
+        not match the candidate count.
     """
 
     if isinstance(candidates, tf.data.Dataset):
       candidates = tf.concat(list(candidates), axis=0)  # pytype: disable=wrong-arg-types
+
+    if tf.rank(candidates) != 2:
+      raise ValueError(
+          f"The candidates tensor must be 2D (got {candidates.shape}).")
 
     if identifiers is None:
       identifiers = tf.range(candidates.shape[0])
@@ -315,9 +348,8 @@ class BruteForce(tf.keras.Model, TopK):
     if isinstance(identifiers, tf.data.Dataset):
       identifiers = tf.concat(list(identifiers), axis=0)  # pytype: disable=wrong-arg-types
 
-    if tf.rank(candidates) != 2:
-      raise ValueError(
-          f"The candidates tensor must be 2D (got {candidates.shape}).")
+    if len(identifiers.shape) == 0 or identifiers.shape[0] != candidates.shape[0]:
+      raise ValueError("Provide one identifier per candidate.")
 
     # We need any value that has the correct dtype.
     identifiers_initial_value = tf.zeros((), dtype=identifiers.dtype)
