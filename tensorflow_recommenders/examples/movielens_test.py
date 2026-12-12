@@ -18,6 +18,7 @@
 import unittest
 
 import numpy as np
+import tensorflow as tf
 
 from tensorflow_recommenders.examples import movielens
 
@@ -72,3 +73,50 @@ class EvaluationTest(unittest.TestCase):
       self._evaluate([1], catalog=[1, 1])
     with self.assertRaises(ValueError):
       self._evaluate([])
+
+
+class DatasetTest(unittest.TestCase):
+
+  def _ratings(self):
+    return tf.data.Dataset.from_tensor_slices({
+        "user_id": ["a", "a", "a", "b"],
+        "movie_title": ["x", "y", "z", "w"],
+        "user_rating": [1., 2., 3., 4.],
+    })
+
+  def test_listwise_scalar_features_keep_pairs_and_seed(self):
+    def sample():
+      return list(movielens.sample_listwise(
+          self._ratings(), num_list_per_user=4, num_examples_per_list=2,
+          seed=123).as_numpy_iterator())
+
+    first, second = sample(), sample()
+    self.assertEqual(len(first), 4)
+    for left, right in zip(first, second):
+      self.assertEqual(left["user_id"], b"a")
+      self.assertEqual(left["movie_title"].shape, (2,))
+      self.assertEqual(len(set(left["movie_title"])), 2)
+      np.testing.assert_array_equal(left["movie_title"], right["movie_title"])
+      for title, rating in zip(left["movie_title"], left["user_rating"]):
+        self.assertEqual({b"x": 1., b"y": 2., b"z": 3.}[title], rating)
+
+  def test_empty_listwise_signature_and_invalid_sizes(self):
+    data = movielens.sample_listwise(self._ratings(), num_examples_per_list=6)
+    self.assertEqual(list(data), [])
+    self.assertEqual(data.element_spec["movie_title"].shape, (6,))
+    self.assertEqual(data.element_spec["movie_title"].dtype, tf.string)
+    self.assertEqual(data.element_spec["user_rating"].dtype, tf.float32)
+    for invalid in (0, -1, 2.5):
+      with self.assertRaises(ValueError):
+        movielens.sample_listwise(self._ratings(), num_list_per_user=invalid)
+      with self.assertRaises(ValueError):
+        movielens.sample_listwise(self._ratings(), num_examples_per_list=invalid)
+
+  def test_real_movie_dataset(self):
+    movies = tf.data.Dataset.from_tensor_slices({"movie_id": [1, 2, 3]})
+    test = tf.data.Dataset.from_tensor_slices({"user_id": ["u"], "movie_id": [3]})
+    result = movielens.evaluate(
+        user_model=lambda _: tf.ones((1, 1)),
+        movie_model=lambda batch: tf.cast(batch["movie_id"][:, None], tf.float32),
+        movies=movies, test=test, k=1)
+    self.assertEqual(result, {"precision_at_k": 1., "recall_at_k": 1.})

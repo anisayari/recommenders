@@ -74,14 +74,14 @@ class FactorizedTopKTestBase(tf.test.TestCase, parameterized.TestCase):
           # A batch size of 3 ensures the batches are smaller than k.
           (1024, 3),
           (42, 123, 256),
-          (np.int64, np.str, None),
+          (np.int64, str, None),
       ))
   def test_streaming(self, *args, **kwargs):
     self.run_top_k_test(factorized_top_k.Streaming, *args, **kwargs)
 
   @parameterized.parameters(
       itertools.product((5, 10), (3, 16), (3, 15, 16), (1024, 128),
-                        (42, 123, 256), (np.int64, np.str, None)))
+                        (42, 123, 256), (np.int64, str, None)))
   def test_brute_force(self, *args, **kwargs):
     self.run_top_k_test(factorized_top_k.BruteForce, *args, **kwargs)
 

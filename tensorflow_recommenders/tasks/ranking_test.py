@@ -71,7 +71,11 @@ class RankingTest(tf.test.TestCase):
 
         loss = task(predictions=predictions, labels=labels)
 
-        sess.run([var.initializer for var in task.variables])
+        # Keras keeps metric state outside task.variables on recent TF 2.x.
+        variables = list(task.variables)
+        for metric in task.metrics:
+          variables.extend(metric.variables)
+        sess.run([var.initializer for var in variables])
         sess.run(loss)
 
         metrics = {

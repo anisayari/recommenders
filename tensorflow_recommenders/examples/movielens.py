@@ -139,8 +139,8 @@ def _sample_list(
   ]
 
   return (
-      tf.concat(sampled_movie_titles, 0),
-      tf.concat(sampled_ratings, 0),
+      tf.stack([tf.reshape(value, []) for value in sampled_movie_titles]),
+      tf.stack([tf.reshape(value, []) for value in sampled_ratings]),
   )
 
 
@@ -171,34 +171,29 @@ def sample_listwise(
       Each example contains three keys: "user_id", "movie_title", and
       "user_rating". "user_id" maps to a string tensor that represents the user
       id for the example. "movie_title" maps to a tensor of shape
-      [sum(num_example_per_list)] with dtype tf.string. It represents the list
+      [num_examples_per_list] with dtype tf.string. It represents the list
       of candidate movie ids. "user_rating" maps to a tensor of shape
-      [sum(num_example_per_list)] with dtype tf.float32. It represents the
+      [num_examples_per_list] with dtype tf.float32. It represents the
       rating of each movie in the candidate list.
   """
+  for count in (num_list_per_user, num_examples_per_list):
+    if isinstance(count, bool) or not isinstance(count, numbers.Integral) or count <= 0:
+      raise ValueError("List counts and sizes must be positive integers.")
   random_state = np.random.RandomState(seed)
 
   example_lists_by_user = collections.defaultdict(_create_feature_dict)
-
-  movie_title_vocab = set()
   for example in rating_dataset:
-    user_id = example["user_id"].numpy()
-    example_lists_by_user[user_id]["movie_title"].append(
-        example["movie_title"],)
-    example_lists_by_user[user_id]["user_rating"].append(
-        example["user_rating"],
-    )
-    movie_title_vocab.add(example["movie_title"].numpy())
+    user_id = tf.reshape(example["user_id"], []).numpy()
+    features = example_lists_by_user[user_id]
+    features["movie_title"].append(example["movie_title"])
+    features["user_rating"].append(example["user_rating"])
 
   tensor_slices = {"user_id": [], "movie_title": [], "user_rating": []}
 
   for user_id, feature_lists in example_lists_by_user.items():
+    if len(feature_lists["movie_title"]) < num_examples_per_list:
+      continue
     for _ in range(num_list_per_user):
-
-      # Drop the user if they don't have enough ratings.
-      if len(feature_lists["movie_title"]) < num_examples_per_list:
-        continue
-
       sampled_movie_titles, sampled_ratings = _sample_list(
           feature_lists,
           num_examples_per_list,
@@ -208,4 +203,12 @@ def sample_listwise(
       tensor_slices["movie_title"].append(sampled_movie_titles)
       tensor_slices["user_rating"].append(sampled_ratings)
 
+  if not tensor_slices["user_id"]:
+    # Preserve the element signature when no user has enough ratings.
+    shape = [0, num_examples_per_list]
+    tensor_slices = {
+        "user_id": tf.constant([], dtype=tf.string),
+        "movie_title": tf.constant([], shape=shape, dtype=tf.string),
+        "user_rating": tf.constant([], shape=shape, dtype=tf.float32),
+    }
   return tf.data.Dataset.from_tensor_slices(tensor_slices)
