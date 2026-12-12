@@ -1,3 +1,4 @@
 # Building docs.
 fire
+nbformat>=5
 git+https://github.com/tensorflow/docs

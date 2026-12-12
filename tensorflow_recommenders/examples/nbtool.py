@@ -15,14 +15,14 @@
 # Lint-as: python3
 """Tools for cleaning and testing notebooks."""
 
-import glob
 import os
+from pathlib import Path
+import stat
 import subprocess
 import tempfile
 
 from typing import Text
 
-import fire
 import nbformat
 
 
@@ -35,12 +35,13 @@ def clean_cell(cell):
       del metadata[key]
 
   if cell["cell_type"] == "code":
-    cell["execution_count"] = 0
+    cell["execution_count"] = None
+    cell["outputs"] = []
 
 
 def clean_notebook(notebook):
   """Cleans a notebook."""
-  colab = notebook["metadata"]["colab"]
+  colab = notebook["metadata"].get("colab", {})
 
   for key in ("defaultview", "views", "last_runtime", "provenance"):
     if key in colab:
@@ -52,57 +53,74 @@ def clean_notebook(notebook):
   return notebook
 
 
+def _notebooks(path):
+  """Yield notebook files in deterministic order."""
+  path = Path(path)
+  if path.is_file() and path.suffix == ".ipynb":
+    return [path]
+  if not path.is_dir():
+    raise ValueError("Expected a notebook or a directory: {}".format(path))
+  return sorted(p for p in path.glob("*.ipynb") if p.is_file())
+
+
+def _rewrite(path, clean):
+  """Validate and stage the full notebook before replacing the original."""
+  path = path.resolve()
+  with path.open(encoding="utf-8") as source:
+    notebook = nbformat.read(source, as_version=4)
+  if clean:
+    clean_notebook(notebook)
+  nbformat.validate(notebook)
+  temporary = None
+  try:
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=str(path.parent), delete=False
+    ) as output:
+      temporary = output.name
+      nbformat.write(notebook, output)
+    os.chmod(temporary, stat.S_IMODE(path.stat().st_mode))
+    os.replace(temporary, str(path))
+    temporary = None
+  finally:
+    if temporary is not None:
+      os.remove(temporary)
+
+
 class NBTool:
   """Tool for checking and cleaning notebooks."""
 
-  def format(self, path):
-    """Formats notebooks."""
-
-    for notebook_path in glob.glob(os.path.join(path, "*ipynb")):
+  def format(self, path: Text):
+    """Formats notebooks while retaining saved output."""
+    for notebook_path in _notebooks(path):
       print(f"Formatting {notebook_path}")
-
-      with open(notebook_path, "r") as notebook_file:
-        notebook = nbformat.read(notebook_file, as_version=4)
-
-      with open(notebook_path, "w") as notebook_file:
-        nbformat.write(notebook, notebook_file)
+      _rewrite(notebook_path, clean=False)
 
   def clean(self, path: Text):
-    """Cleans notebooks."""
-    for notebook_path in glob.glob(os.path.join(path, "*ipynb")):
+    """Clears execution counts, outputs and transient Colab metadata."""
+    for notebook_path in _notebooks(path):
       print(f"Cleaning {notebook_path}")
-
-      with open(notebook_path, "r") as notebook_file:
-        notebook = nbformat.read(notebook_file, as_version=4)
-
-      notebook = clean_notebook(notebook)
-
-      with open(notebook_path, "w") as notebook_file:
-        nbformat.write(notebook, notebook_file)
+      _rewrite(notebook_path, clean=True)
 
   def check(self, path: Text):
-    """Executes a notebook, checking for execution errors."""
-
-    with tempfile.NamedTemporaryFile(mode="w", delete=True) as fle:
-      fname = fle.name
+    """Executes a notebook without writing results into the source tree."""
+    with tempfile.TemporaryDirectory() as output:
       args = ["jupyter", "nbconvert", "--to", "notebook", "--execute",
               "--ExecutePreprocessor.timeout=600",
               "--ExecutePreprocessor.kernel_name=python3",
-              "--output", fname, path]
-
+              "--output-dir", output, "--output", "checked.ipynb", str(path)]
       try:
         subprocess.check_output(args, stderr=subprocess.STDOUT)
-      except subprocess.CalledProcessError as e:
-        raise Exception(
-            f"Execution of notebook {path} failed: {e.stdout, e.stderr}.")
+      except subprocess.CalledProcessError as error:
+        details = (error.output or b"").decode("utf-8", errors="replace")
+        raise RuntimeError(f"Execution of notebook {path} failed: {details}") from error
 
   def check_all(self, path: Text):
     """Runs all notebooks under path."""
-    for notebook_path in glob.glob(os.path.join(path, "*ipynb")):
+    for notebook_path in _notebooks(path):
       print(f"Executing {notebook_path}")
-
       self.check(notebook_path)
 
 
 if __name__ == "__main__":
+  import fire
   fire.Fire(NBTool, name="nbtool")

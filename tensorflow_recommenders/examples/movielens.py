@@ -15,8 +15,8 @@
 # Lint as: python3
 """Functions supporting Movielens examples."""
 
-import array
 import collections
+import numbers
 
 from typing import Dict, List, Optional, Text, Tuple
 
@@ -39,54 +39,71 @@ def evaluate(user_model: tf.keras.Model,
     movies: Dataset of movies.
     train: Training dataset. If supplied, recommendations for training watches
       will be removed.
-    k: The cutoff value at which to compute precision and recall.
+    k: Positive cutoff. Precision always uses k as the denominator, even
+      when fewer than k unseen movies are available.
 
   Returns:
-   Dictionary of metrics.
+    Macro-averaged precision and recall over users with unseen test movies.
+    Duplicate interactions count once. Tied scores follow the catalog order.
+
+  Raises:
+    ValueError: If there are no eligible test movies or the catalog, scores
+      or cutoff are invalid.
   """
 
-  movie_ids = np.concatenate(
-      list(movies.batch(1000).map(lambda x: x["movie_id"]).as_numpy_iterator()))
+  if isinstance(k, bool) or not isinstance(k, numbers.Integral) or k <= 0:
+    raise ValueError("k must be a positive integer.")
 
-  movie_vocabulary = dict(zip(movie_ids.tolist(), range(len(movie_ids))))
+  # A shuffled dataset may have a different order each time it is iterated.
+  # Build the id index and its embedding matrix from the exact same batches.
+  movie_vocabulary = {}
+  batches = []
+  for batch in movies.batch(4096):
+    ids = batch["movie_id"]
+    embeddings = np.asarray(movie_model({"movie_id": ids}))
+    if embeddings.ndim != 2 or len(embeddings) != len(ids):
+      raise ValueError("Expected one embedding vector per movie.")
+    for movie_id in np.asarray(ids).tolist():
+      if movie_id in movie_vocabulary:
+        raise ValueError("Movie ids must be unique.")
+      movie_vocabulary[movie_id] = len(movie_vocabulary)
+    batches.append(embeddings)
+  if not batches:
+    raise ValueError("The movie catalog is empty.")
+  movie_embeddings = np.concatenate(batches, axis=0)
 
-  train_user_to_movies = collections.defaultdict(lambda: array.array("i"))
-  test_user_to_movies = collections.defaultdict(lambda: array.array("i"))
-
+  train_user_to_movies = collections.defaultdict(set)
+  test_user_to_movies = collections.defaultdict(set)
   if train is not None:
     for row in train.as_numpy_iterator():
-      user_id = row["user_id"]
-      movie_id = movie_vocabulary[row["movie_id"]]
-      train_user_to_movies[user_id].append(movie_id)
+      movie_id = movie_vocabulary.get(row["movie_id"])
+      if movie_id is not None:
+        train_user_to_movies[row["user_id"]].add(movie_id)
 
   for row in test.as_numpy_iterator():
     user_id = row["user_id"]
-    movie_id = movie_vocabulary[row["movie_id"]]
-    test_user_to_movies[user_id].append(movie_id)
+    movie_id = movie_vocabulary.get(row["movie_id"])
+    if movie_id is None:
+      raise ValueError("Test movie id is missing from the catalog.")
+    if movie_id not in train_user_to_movies[user_id]:
+      test_user_to_movies[user_id].add(movie_id)
 
-  movie_embeddings = np.concatenate(
-      list(movies.batch(4096).map(
-          lambda x: movie_model({"movie_id": x["movie_id"]})
-      ).as_numpy_iterator()))
-
+  if not test_user_to_movies:
+    raise ValueError("No unseen test movies to evaluate.")
   precision_values = []
   recall_values = []
-
-  for (user_id, test_movies) in test_user_to_movies.items():
-    user_embedding = user_model({"user_id": np.array([user_id])}).numpy()
-    scores = (user_embedding @ movie_embeddings.T).flatten()
-
-    test_movies = np.frombuffer(test_movies, dtype=np.int32)
-
-    if train is not None:
-      train_movies = np.frombuffer(
-          train_user_to_movies[user_id], dtype=np.int32)
-      scores[train_movies] = -1e6
-
-    top_movies = np.argsort(-scores)[:k]
-    num_test_movies_in_k = sum(x in top_movies for x in test_movies)
-    precision_values.append(num_test_movies_in_k / k)
-    recall_values.append(num_test_movies_in_k / len(test_movies))
+  for user_id, relevant in test_user_to_movies.items():
+    user_embedding = np.asarray(user_model({"user_id": np.array([user_id])}))
+    scores = (user_embedding @ movie_embeddings.T).ravel()
+    if scores.size != len(movie_vocabulary) or not np.isfinite(scores).all():
+      raise ValueError("Expected one finite score per movie.")
+    eligible = np.ones(len(movie_vocabulary), dtype=bool)
+    eligible[list(train_user_to_movies[user_id])] = False
+    candidates = np.flatnonzero(eligible)
+    order = np.argsort(-scores[candidates], kind="mergesort")
+    hits = len(relevant.intersection(candidates[order[:k]]))
+    precision_values.append(hits / k)
+    recall_values.append(hits / len(relevant))
 
   return {
       "precision_at_k": np.mean(precision_values),

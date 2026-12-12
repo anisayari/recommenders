@@ -27,3 +27,17 @@ information on using pull requests.
 
 This project follows
 [Google's Open Source Community Guidelines](https://opensource.google/conduct/).
+## Maintaining example notebooks
+
+Install the docs extras for the notebook utilities. Run these commands from
+the repository root on a single notebook or a directory of notebooks.
+
+```sh
+python tensorflow_recommenders/examples/nbtool.py format docs/examples
+python tensorflow_recommenders/examples/nbtool.py clean docs/examples/quickstart.ipynb
+```
+
+`format` keeps existing outputs. `clean` removes code outputs, execution counts
+and transient Colab metadata. Both commands validate and stage each file before
+replacing the original. `check` and `check_all` execute notebook code via Jupyter
+and require a Python kernel and nbconvert. Only use them on trusted notebooks.
